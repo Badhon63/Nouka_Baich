@@ -1,0 +1,1284 @@
+import math
+import os
+import random
+import pygame
+
+pygame.init()
+WIN_W, WIN_H = 1000, 560
+is_fullscreen = False
+screen = pygame.display.set_mode((WIN_W, WIN_H))
+WIDTH, HEIGHT = screen.get_size()
+
+pygame.display.set_caption("Bangla Nouka Baich - Side View")
+clock = pygame.time.Clock()
+font = pygame.font.SysFont(None, 28)
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ASSETS_DIR = os.path.join(BASE_DIR, "assets")
+
+
+def load_image(filename):
+    path = os.path.join(ASSETS_DIR, filename)
+    if not os.path.exists(path):
+        return None
+    try:
+        return pygame.image.load(path).convert_alpha()
+    except pygame.error:
+        return None
+
+
+def fit_sprite(img, width=None, height=None, crop=None):
+    """স্বচ্ছ ফাঁকা অংশ কেটে, aspect ratio ঠিক রেখে স্কেল করে (stretch হবে না)।"""
+    if img is None:
+        return None
+    if crop is None:
+        crop = img.get_bounding_rect(40)
+    img = img.subsurface(crop).copy()
+    w, h = img.get_size()
+    if width is not None:
+        height = max(1, round(h * width / w))
+    else:
+        width = max(1, round(w * height / h))
+    return pygame.transform.smoothscale(img, (width, height))
+
+
+# নৌকা + মাঝি (দুই ফ্রেমে একই crop, তাই বসা/দাঁড়ানোর সময় নৌকা কাঁপবে না)
+BOAT_W = 400
+_raw_frames = [f for f in (load_image("boat_frame1.png"), load_image("boat_frame2.png")) if f is not None]
+boat_frames = []
+if _raw_frames:
+    _union = _raw_frames[0].get_bounding_rect(40).copy()
+    for _f in _raw_frames[1:]:
+        _union.union_ip(_f.get_bounding_rect(40))
+    boat_frames = [fit_sprite(f, width=BOAT_W, crop=_union) for f in _raw_frames]
+BOAT_H = boat_frames[0].get_height() if boat_frames else 100
+HYACINTH_W = 100
+hyacinth_img = fit_sprite(load_image("hyacinth.png"), width=HYACINTH_W)
+
+# আকাশের মেঘ
+cloud_img = fit_sprite(load_image("clouds.png"), width=240)
+
+# পাড়ের দৃশ্য (বসতভিটা, প্রাইমারি স্কুল, মাটির ঘর, গাছ)
+compound_img = fit_sprite(load_image("village_compound.png"), width=400)
+school_img = fit_sprite(load_image("primary_school.png"), width=250)
+house_img = fit_sprite(load_image("village_house.png"), width=200)
+tree_img = fit_sprite(load_image("tree.png"), width=130)
+
+SCENERY_ASSETS = {
+    "compound": compound_img,
+    "school": school_img,
+    "house": house_img,
+    "tree": tree_img,
+}
+
+SCENERY_OFFSETS = {
+    "compound": 14,
+    "school": 8,
+    "house": 8,
+    "tree": 8,
+}
+
+# bank_road.png: ছবির কোন row-তে আকাশ শেষ (উপরের স্বচ্ছ অংশ) আর কোন row-তে পাড় নদীর সাথে মিশেছে
+bank_src = load_image("bank_road.png")
+BANK_H_RATIO = 0.22      # স্ক্রিনের উচ্চতার কত অংশ জুড়ে পাড় থাকবে
+BANK_ROAD_FRAC = 0.40    # পাড়ের নিচ থেকে কত অংশ উপরে রাস্তা (বাড়ি-ঘর এখানে দাঁড়ায়)
+BANK_OVERLAP = 6         # পাড়ের নিচের কিনারা নদীর কতটুকু ভেতরে ঢুকবে
+WATER_HIDE = 24          # নদীর ছবি পাড়ের পেছনে কতটুকু উপর থেকে শুরু হবে
+
+# নদীর ছবি
+water_src = load_image("river_water.png")
+
+# রঙ
+SKY_TOP = (125, 190, 245)
+SKY_BOTTOM = (210, 236, 255)
+BANK_TOP = (86, 158, 78)
+BANK_BOTTOM = (52, 114, 58)
+BANK_EDGE = (36, 78, 44)
+RIVER_BLUE = (24, 108, 156)
+BOAT_WOOD = (120, 58, 24)
+BOAT_TRIM = (225, 55, 45)
+HYACINTH_GREEN = (52, 128, 58)
+
+
+def get_lanes(h):
+    river_top = int(h * 0.48)
+    lane_area = max(120, h - river_top - 60)
+    return [
+        river_top + int(lane_area * 0.24),
+        river_top + int(lane_area * 0.56),
+        river_top + int(lane_area * 0.88),
+    ]
+
+
+LANES = get_lanes(HEIGHT)
+
+
+def build_sky(w, h):
+    """মসৃণ উল্লম্ব গ্রেডিয়েন্ট (২টা আলাদা রঙের ব্লক নয়)।"""
+    surf = pygame.Surface((w, h))
+    for y in range(h):
+        t = y / max(1, h - 1)
+        col = tuple(int(SKY_TOP[i] + (SKY_BOTTOM[i] - SKY_TOP[i]) * t) for i in range(3))
+        pygame.draw.line(surf, col, (0, y), (w, y))
+    return surf
+
+
+def build_bank(river_y, h):
+    """bank_road.png: ফাঁকা অংশ কেটে aspect ঠিক রেখে স্কেল, mirror-tile করে seamless strip।"""
+    if bank_src is None:
+        return None, 0, 0, 0
+    img = bank_src.subsurface(bank_src.get_bounding_rect(40)).copy()
+    bh = max(1, round(h * BANK_H_RATIO))
+    bw = max(1, round(img.get_width() * bh / img.get_height()))
+    scaled = pygame.transform.smoothscale(img, (bw, bh))
+    strip = pygame.Surface((bw * 2, bh), pygame.SRCALPHA)
+    strip.blit(scaled, (0, 0))
+    strip.blit(pygame.transform.flip(scaled, True, False), (bw, 0))
+    return strip, bw, river_y + BANK_OVERLAP - bh, bh
+
+
+def build_water(river_y, h):
+    """river_water.png: aspect ঠিক রেখে স্কেল, mirror-tile করে seamless strip।"""
+    if water_src is None:
+        return None, 0, 0
+    top = river_y - WATER_HIDE
+    wh = max(1, h - top)
+    ww = max(1, round(water_src.get_width() * wh / water_src.get_height()))
+    scaled = pygame.transform.smoothscale(water_src, (ww, wh))
+    strip = pygame.Surface((ww * 2, wh))
+    strip.blit(scaled, (0, 0))
+    strip.blit(pygame.transform.flip(scaled, True, False), (ww, 0))
+    return strip, ww, top
+
+
+river_y = ground_y = bank_y = bank_w = bank_h = water_w = water_y = 0
+sky_surf = bank_strip = water_strip = None
+
+
+def rebuild_scene():
+    global river_y, ground_y, bank_y, bank_w, bank_h, sky_surf, bank_strip
+    global water_strip, water_w, water_y
+    river_y = int(HEIGHT * 0.47)
+    sky_surf = build_sky(WIDTH, river_y + BANK_OVERLAP)
+    bank_strip, bank_w, bank_y, bank_h = build_bank(river_y, HEIGHT)
+    water_strip, water_w, water_y = build_water(river_y, HEIGHT)
+    if bank_strip:
+        ground_y = bank_y + bank_h - int(bank_h * BANK_ROAD_FRAC)
+    else:
+        ground_y = river_y - int(HEIGHT * 0.08)
+
+
+rebuild_scene()
+
+from types import SimpleNamespace
+
+# =====================================================================
+#  RACE SETTINGS
+# =====================================================================
+boat_x = 90                      # player-er nouka screen-e fixed thake
+BOW_X = boat_x + BOAT_W          # player-er nouka-r mathar x
+WS = 1.15                        # water-er jinish (nouka, kochuripana) distance-unit pichhu koto px sorbe
+BS = 0.48                        # par-er scenery distance-unit pichhu koto px sorbe
+RACE_LEN = 18000.0               # race koto distance (~75 sec)
+START_DIST = -10.0               # start line-er thik pichone
+CAPSIZE_TIME = 3.5               # nouka ultale koto second lage
+START_GATE_X = 500               # haat_start surface-er bhitor gate-er x
+FINISH_GATE_X = 90               # haat_finish surface-er bhitor gate-er x
+
+OW, OH, OB = 250, 125, 118       # samne-asha nouka: width, height, hull-er tola
+WAVE_W, WAVE_H = 300, 130        # boro dheu
+
+big_font = pygame.font.SysFont(None, 130)
+mid_font = pygame.font.SysFont(None, 46)
+hud_font = pygame.font.SysFont(None, 30)
+small_font = pygame.font.SysFont(None, 22)
+
+
+def draw_text(text, fnt, color, pos, center=False, shadow=True):
+    img = fnt.render(text, True, color)
+    r = img.get_rect()
+    if center:
+        r.center = pos
+    else:
+        r.topleft = pos
+    if shadow:
+        sh = fnt.render(text, True, (20, 20, 30))
+        screen.blit(sh, (r.x + 2, r.y + 2))
+    screen.blit(img, r)
+    return r
+
+
+def panel(rect, alpha=150, color=(10, 18, 30), radius=12):
+    surf = pygame.Surface((rect[2], rect[3]), pygame.SRCALPHA)
+    pygame.draw.rect(surf, (*color, alpha), (0, 0, rect[2], rect[3]), border_radius=radius)
+    screen.blit(surf, (rect[0], rect[1]))
+
+
+# =====================================================================
+#  HAAT BAZAR GHAT (start) ar MELA GHAT (finish) - code diye aka
+# =====================================================================
+HAAT_W, HAAT_H = 590, 205
+OUTLINE = (62, 40, 24)
+BAMBOO = (170, 132, 66)
+WOOD = (146, 98, 52)
+WOOD_LT = (186, 134, 74)
+SAREE_COLS = [(205, 58, 58), (52, 110, 190), (232, 170, 40), (60, 150, 88), (150, 70, 160), (230, 110, 60)]
+SHIRT_COLS = [(240, 240, 230), (70, 120, 190), (190, 80, 60), (90, 150, 100), (220, 190, 70)]
+LUNGI_COLS = [(60, 90, 150), (150, 60, 60), (80, 130, 90), (210, 210, 200)]
+SKINS = [(166, 108, 70), (142, 92, 58), (190, 130, 88), (120, 76, 46)]
+GOODS = [(206, 52, 42), (86, 156, 62), (236, 146, 40), (178, 136, 82), (120, 72, 150)]
+CANOPY_COLS = [(214, 64, 52), (52, 112, 196), (232, 168, 40), (70, 150, 90), (160, 70, 150)]
+
+
+def build_haat(kind):
+    S = 2
+    rnd = random.Random(7 if kind == "start" else 19)
+    surf = pygame.Surface((HAAT_W * S, HAAT_H * S), pygame.SRCALPHA)
+    base = HAAT_H - 6
+
+    def _i(v):
+        return int(round(v * S))
+
+    def R(x, y, w, h, col, out=None):
+        rc = (_i(x), _i(y), _i(w), _i(h))
+        pygame.draw.rect(surf, col, rc)
+        if out:
+            pygame.draw.rect(surf, out, rc, S)
+
+    def C(x, y, r, col, out=None):
+        pygame.draw.circle(surf, col, (_i(x), _i(y)), _i(r))
+        if out:
+            pygame.draw.circle(surf, out, (_i(x), _i(y)), _i(r), S)
+
+    def PG(pts, col, out=None):
+        p = [(_i(x), _i(y)) for x, y in pts]
+        pygame.draw.polygon(surf, col, p)
+        if out:
+            pygame.draw.polygon(surf, out, p, S)
+
+    def L(p1, p2, col, w=1):
+        pygame.draw.line(surf, col, (_i(p1[0]), _i(p1[1])), (_i(p2[0]), _i(p2[1])), max(1, _i(w)))
+
+    def person(x, arms_up=False):
+        skin = rnd.choice(SKINS)
+        h = rnd.randint(34, 42)
+        if rnd.random() < 0.45:  # meye, saree
+            col = rnd.choice(SAREE_COLS)
+            PG([(x - 5, base - h + 11), (x + 5, base - h + 11), (x + 7, base - 2), (x - 7, base - 2)], col, OUTLINE)
+            C(x, base - h + 6, 5, (30, 22, 18))
+            C(x + 1, base - h + 7, 4, skin)
+        else:  # purush, lungi + shirt
+            shirt = rnd.choice(SHIRT_COLS)
+            lungi = rnd.choice(LUNGI_COLS)
+            R(x - 5, base - h + 11, 10, 14, shirt, OUTLINE)
+            R(x - 5, base - h + 25, 10, h - 27, lungi, OUTLINE)
+            R(x - 4, base - 3, 3, 3, skin)
+            R(x + 1, base - 3, 3, 3, skin)
+            C(x, base - h + 6, 5, skin, OUTLINE)
+            if rnd.random() < 0.4:
+                R(x - 4, base - h + 1, 8, 3, (245, 245, 240))
+        if arms_up:
+            L((x - 5, base - h + 13), (x - 10, base - h + 2), skin, 2)
+            L((x + 5, base - h + 13), (x + 10, base - h + 2), skin, 2)
+        else:
+            L((x - 5, base - h + 13), (x - 6, base - h + 24), skin, 2)
+            L((x + 5, base - h + 13), (x + 6, base - h + 24), skin, 2)
+
+    def stall(x, w, col):
+        # bash-er khuti
+        R(x - 2, base - 78, 4, 78, BAMBOO, OUTLINE)
+        R(x + w - 2, base - 78, 4, 78, BAMBOO, OUTLINE)
+        # dokandar
+        vc = rnd.choice(SHIRT_COLS)
+        R(x + w / 2 - 7, base - 58, 14, 26, vc, OUTLINE)
+        C(x + w / 2, base - 64, 6, rnd.choice(SKINS), OUTLINE)
+        R(x + w / 2 - 5, base - 71, 10, 3, (245, 245, 240))
+        # counter + jinish
+        R(x, base - 32, w, 24, WOOD, OUTLINE)
+        R(x - 2, base - 35, w + 4, 4, WOOD_LT, OUTLINE)
+        n = int(w // 10)
+        for i in range(n):
+            gc = rnd.choice(GOODS)
+            C(x + 6 + i * 10, base - 40, 4.5, gc, OUTLINE)
+            if i % 2 == 0:
+                C(x + 11 + i * 10, base - 45, 4, rnd.choice(GOODS), OUTLINE)
+        # chhad
+        PG([(x - 12, base - 72), (x + w + 12, base - 72), (x + w + 6, base - 96), (x - 6, base - 96)], col, OUTLINE)
+        nst = 6
+        for i in range(0, nst, 2):
+            a0, a1 = i / nst, (i + 1) / nst
+            PG([(x - 6 + (w + 12) * a0, base - 96), (x - 6 + (w + 12) * a1, base - 96),
+                (x - 12 + (w + 24) * a1, base - 72), (x - 12 + (w + 24) * a0, base - 72)], (242, 236, 220))
+        step = (w + 24) / 8
+        for i in range(8):
+            C(x - 12 + step * (i + 0.5), base - 72, step / 2, col if i % 2 else (242, 236, 220), OUTLINE)
+        # bosta
+        R(x + w + 8, base - 16, 14, 16, (222, 206, 172), OUTLINE)
+
+    def bunting(x1, x2, ytop):
+        pts = []
+        for i in range(25):
+            t = i / 24
+            pts.append((x1 + (x2 - x1) * t, ytop + 8 * math.sin(math.pi * t)))
+        for a, b in zip(pts, pts[1:]):
+            L(a, b, (90, 60, 40), 1)
+        for i in range(2, 24, 3):
+            x, y = pts[i]
+            PG([(x - 4, y), (x + 4, y), (x, y + 9)], rnd.choice(SAREE_COLS), OUTLINE)
+
+    def gate(gx, label, col):
+        R(gx - 66, base - 156, 6, 156, BAMBOO, OUTLINE)
+        R(gx + 60, base - 156, 6, 156, BAMBOO, OUTLINE)
+        R(gx - 62, base - 152, 124, 26, col, OUTLINE)
+        for i in range(0, 124, 8):
+            R(gx - 62 + i, base - 126, 8, 6, (20, 20, 20) if (i // 8) % 2 == 0 else (245, 245, 245), OUTLINE)
+        f = pygame.font.SysFont(None, 21 * S)
+        t = f.render(label, True, (255, 255, 255))
+        surf.blit(t, (_i(gx) - t.get_width() // 2, _i(base - 139) - t.get_height() // 2))
+        for sx in (gx - 60, gx + 34):  # Bangladesh flag
+            R(sx, base - 168, 26, 16, (0, 106, 78), OUTLINE)
+            C(sx + 12, base - 160, 4.5, (219, 35, 55))
+
+    def sign(cx, text):
+        R(cx - 34, base - 118, 4, 22, BAMBOO, OUTLINE)
+        R(cx + 30, base - 118, 4, 22, BAMBOO, OUTLINE)
+        R(cx - 52, base - 134, 104, 20, (36, 120, 70), OUTLINE)
+        f = pygame.font.SysFont(None, 16 * S)
+        t = f.render(text, True, (255, 255, 255))
+        surf.blit(t, (_i(cx) - t.get_width() // 2, _i(base - 124) - t.get_height() // 2))
+
+    if kind == "start":
+        xs = [14, 142, 270]
+        for i, x in enumerate(xs):
+            stall(x, 104, CANOPY_COLS[i % len(CANOPY_COLS)])
+        sign(xs[1] + 52, "HAAT BAZAR")
+        bunting(xs[0] - 6, xs[2] + 110, base - 100)
+        for px in (126, 134, 250, 258, 380, 392, 404, 418, 432, 452, 468, 540, 556):
+            person(px)
+        gate(START_GATE_X, "START", (200, 40, 44))
+    else:
+        xs = [196, 324, 452]
+        for i, x in enumerate(xs):
+            stall(x, 104, CANOPY_COLS[(i + 2) % len(CANOPY_COLS)])
+        sign(xs[1] + 52, "GRAM MELA")
+        bunting(xs[0] - 6, xs[2] + 110, base - 100)
+        for px in (22, 34, 46, 58, 70, 110, 122, 134, 150, 168, 180, 310, 440, 566):
+            person(px, arms_up=px < 190)
+        gate(FINISH_GATE_X, "FINISH", (30, 120, 60))
+        for _ in range(26):  # confetti
+            R(rnd.randint(10, 190), rnd.randint(20, 110), 3, 3, rnd.choice(SAREE_COLS))
+        for bx in (14, 176, 198):  # belun
+            col = rnd.choice(SAREE_COLS)
+            C(bx, base - 150, 9, col, OUTLINE)
+            L((bx, base - 141), (bx + 2, base - 100), (60, 50, 40), 1)
+
+    return pygame.transform.smoothscale(surf, (HAAT_W, HAAT_H))
+
+
+haat_start_img = build_haat("start")
+haat_finish_img = build_haat("finish")
+SCENERY_ASSETS["haat_start"] = haat_start_img
+SCENERY_ASSETS["haat_finish"] = haat_finish_img
+SCENERY_OFFSETS["haat_start"] = 12
+SCENERY_OFFSETS["haat_finish"] = 12
+
+
+# =====================================================================
+#  SAMNE-ASHA NOUKA (pal-er nouka, chhoi-wala nouka) - code diye aka
+# =====================================================================
+def make_country_boat(kind, sail_col, seed):
+    S = 3
+    rnd = random.Random(seed)
+    surf = pygame.Surface((OW * S, OH * S), pygame.SRCALPHA)
+
+    def _i(v):
+        return int(round(v * S))
+
+    def PG(pts, col, out=None, w=1):
+        p = [(_i(x), _i(y)) for x, y in pts]
+        pygame.draw.polygon(surf, col, p)
+        if out:
+            pygame.draw.polygon(surf, out, p, _i(w))
+
+    def L(p1, p2, col, w=1):
+        pygame.draw.line(surf, col, (_i(p1[0]), _i(p1[1])), (_i(p2[0]), _i(p2[1])), max(1, _i(w)))
+
+    def C(x, y, r, col):
+        pygame.draw.circle(surf, col, (_i(x), _i(y)), _i(r))
+
+    def gun(t):
+        return 80 - 14 * (2 * abs(t - 0.5)) ** 2.5
+
+    def bot(t):
+        return OB - 34 * (2 * abs(t - 0.5)) ** 1.4
+
+    n = 28
+    xs = [8 + (OW - 16) * i / n for i in range(n + 1)]
+    ts = [i / n for i in range(n + 1)]
+    hull = [(x, gun(t)) for x, t in zip(xs, ts)] + [(x, bot(t)) for x, t in reversed(list(zip(xs, ts)))]
+
+    if kind == "sail":
+        mx = 118
+        # sail
+        PG([(mx + 3, 12), (mx + 101, 30), (mx + 95, 74), (mx + 3, 76)], sail_col, (120, 100, 70), 1)
+        for k in (1, 2, 3):
+            L((mx + 3 + 24 * k, 14 + 4.5 * k), (mx + 3 + 23 * k, 76 - 0.4 * k), tuple(int(c * 0.82) for c in sail_col), 1)
+        for _ in range(3):
+            px, py = rnd.randint(mx + 8, mx + 80), rnd.randint(26, 58)
+            PG([(px, py), (px + 14, py), (px + 14, py + 10), (px, py + 10)], tuple(int(c * 0.78) for c in sail_col))
+        L((mx, 8), (mx, 82), (88, 60, 34), 4)
+        L((mx + 3, 76), (mx + 98, 74), (88, 60, 34), 3)
+        L((mx + 101, 30), (OW - 20, 70), (70, 56, 40), 1)
+    else:
+        # chhoi (khor-er chhauni)
+        pts = []
+        for i in range(0, 31):
+            a = math.pi * i / 30
+            pts.append((120 - 52 * math.cos(a), 84 - 46 * math.sin(a)))
+        PG(pts, (178, 142, 74), (110, 82, 40), 1.2)
+        for k in range(1, 6):
+            a = math.pi * k / 6
+            L((120 - 52 * math.cos(a), 84 - 46 * math.sin(a)), (120 - 52 * math.cos(a), 84), (126, 96, 46), 1)
+        pygame.draw.ellipse(surf, (46, 32, 22), (_i(64), _i(56), _i(14), _i(28)))
+        L((OW - 22, 40), (OW - 42, OB - 6), (130, 96, 50), 2.5)  # lagi (bash)
+
+    # hull
+    PG(hull, (112, 66, 36), (52, 30, 16), 1.2)
+    PG([(x, gun(t) + 10) for x, t in zip(xs, ts)] + [(x, gun(t) + 13) for x, t in reversed(list(zip(xs, ts)))], (84, 50, 28))
+    PG([(x, gun(t) + 22) for x, t in zip(xs, ts)] + [(x, gun(t) + 24.5) for x, t in reversed(list(zip(xs, ts)))], (84, 50, 28))
+    L((xs[0], gun(0)), (xs[-1], gun(1)), (190, 140, 82), 2.5)
+    for i in range(len(xs) - 1):
+        L((xs[i], gun(ts[i])), (xs[i + 1], gun(ts[i + 1])), (190, 140, 82), 2.5)
+
+    # bosta (bow-r dike)
+    for k in range(3):
+        pygame.draw.ellipse(surf, (222, 206, 172), (_i(34 + k * 12), _i(66 - (k % 2) * 4), _i(14), _i(10)))
+    # majhi (stern)
+    px = 214
+    PG([(px - 5, 64), (px + 5, 64), (px + 5, 76), (px - 5, 76)], rnd.choice([(235, 235, 225), (200, 220, 240)]), (60, 50, 40), 0.8)
+    PG([(px - 5, 50), (px + 5, 50), (px + 5, 64), (px - 5, 64)], rnd.choice([(70, 110, 180), (190, 90, 60), (90, 150, 100)]), (60, 50, 40), 0.8)
+    C(px, 44, 5, (160, 104, 66))
+    L((px - 5, 52), (px - 9, 60), (160, 104, 66), 2)
+    L((px + 5, 52), (px + 9, 60), (160, 104, 66), 2)
+
+    return pygame.transform.smoothscale(surf, (OW, OH))
+
+
+onc_imgs = [
+    make_country_boat("sail", (238, 224, 192), 1),
+    make_country_boat("sail", (236, 196, 150), 2),
+    make_country_boat("chhoi", (0, 0, 0), 3),
+]
+
+
+# =====================================================================
+#  BORO DHEU (jhor-er dheu) - code diye aka
+# =====================================================================
+def make_wave(seed):
+    S = 2
+    W, H = WAVE_W * S, WAVE_H * S
+    rnd = random.Random(seed)
+    peak = 0.30
+
+    def top(x):
+        u = x / W
+        v = (u / peak) ** 0.55 if u < peak else ((1 - u) / (1 - peak)) ** 1.5
+        return (H - 8 * S) - v * (H - 34 * S)
+
+    pts = [(x, top(x)) for x in range(0, W + 1, 4)] + [(W, H), (0, H)]
+    mask = pygame.Surface((W, H), pygame.SRCALPHA)
+    pygame.draw.polygon(mask, (255, 255, 255, 255), pts)
+    grad = pygame.Surface((W, H), pygame.SRCALPHA)
+    for y in range(H):
+        t = max(0.0, min(1.0, (y - H * 0.2) / (H * 0.8)))
+        col = (int(92 + (14 - 92) * t), int(170 + (74 - 170) * t), int(186 + (104 - 186) * t), 228)
+        pygame.draw.line(grad, col, (0, y), (W, y))
+    grad.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+    for _ in range(9):  # dheu-r gay-er dag
+        x0 = rnd.randint(int(0.1 * W), int(0.85 * W))
+        lo, hi = int(top(x0)) + 16 * S, H - 14 * S
+        if lo >= hi:
+            continue
+        y0 = rnd.randint(lo, hi)
+        pygame.draw.line(grad, (170, 220, 232, 150), (x0, y0), (x0 + rnd.randint(20, 50) * S, y0 - rnd.randint(2, 6) * S), 2 * S)
+    for x in range(0, W, 9):  # foena
+        u = x / W
+        r = rnd.randint(3, 7) * S + (2 * S if abs(u - peak) < 0.2 else 0)
+        pygame.draw.circle(grad, (244, 251, 253, 255), (x, int(top(x)) + rnd.randint(-2, 4) * S), r)
+    cx = int(peak * W)
+    pygame.draw.arc(grad, (242, 250, 252, 240), (cx - 40 * S, int(top(cx)) - 6 * S, 76 * S, 46 * S), 0.25 * math.pi, 1.15 * math.pi, 4 * S)
+    return pygame.transform.smoothscale(grad, (WAVE_W, WAVE_H))
+
+
+wave_imgs = [make_wave(1), make_wave(2)]
+
+
+# =====================================================================
+#  RACER (player + competitor nouka)
+# =====================================================================
+if not boat_frames:
+    _ph = pygame.Surface((BOAT_W, BOAT_H), pygame.SRCALPHA)
+    pygame.draw.polygon(_ph, BOAT_WOOD, [(0, BOAT_H - 50), (BOAT_W, BOAT_H - 55), (BOAT_W - 50, BOAT_H - 5), (40, BOAT_H - 5)])
+    boat_frames = [_ph, _ph]
+
+
+def tint_frames(frames, rgb):
+    out = []
+    for fr in frames:
+        t = fr.copy()
+        t.fill((*rgb, 255), special_flags=pygame.BLEND_RGBA_MULT)
+        out.append(t)
+    return out
+
+
+RIVALS = [
+    # name, marker colour, tint, base speed, skill (kotota shotorko)
+    ("Lal Tara", (232, 70, 70), (255, 170, 160), 3.88, 0.75),
+    ("Nil Bijoy", (70, 120, 235), (170, 200, 255), 3.97, 0.60),
+    ("Sobuj Panshi", (60, 190, 90), (180, 255, 180), 4.06, 0.85),
+]
+
+st = SimpleNamespace()
+
+SCENERY_SEQUENCE = ["compound", "school", "house", "tree"]
+
+
+def draw_bird(x, y, phase):
+    flap = math.sin(phase) * 6
+    pygame.draw.lines(screen, (45, 55, 70), False, [(x - 10, y - flap), (x, y + 2), (x + 10, y - flap)], 2)
+
+
+
+class Racer:
+    def __init__(self, name, color, lane, dist, base, skill, frames, is_player=False):
+        self.name = name
+        self.color = color
+        self.lane = lane
+        self.y = float(LANES[lane])
+        self.dist = dist
+        self.speed = 0.0
+        self.base = base
+        self.skill = skill
+        self.frames = frames
+        self.is_player = is_player
+        self.frame_idx = random.randint(0, 1)
+        self.frame_t = random.random() * 0.4
+        self.phase = random.uniform(0, 6.28)
+        self.capsize_t = 0.0
+        self.slow_t = 0.0
+        self.boost_t = 0.0
+        self.lane_cd = 0.0
+        self.bump_cd = 0.0
+        self.burst_t = 0.0
+        self.next_burst = random.uniform(5, 12)
+        self.follow_cap = None
+        self.finish_time = None
+        self.stamina = 100.0
+        self.rolls = {}
+
+    def sx(self):
+        return boat_x + (self.dist - st.P.dist) * WS
+
+
+def new_id():
+    st.next_id += 1
+    return st.next_id
+
+
+def new_race():
+    s = st
+    s.mode = "ready"          # ready -> countdown -> racing -> finished -> results
+    s.cd = 3.0
+    s.clock = 0.0
+    P = Racer("YOU", (255, 215, 70), 1, START_DIST, 4.0, 1.0, boat_frames, True)
+    rivals = []
+    lanes = [0, 2, 0]
+    dists = [START_DIST, START_DIST, START_DIST - 450 / WS]
+    for i, (nm, col, tint, base, skill) in enumerate(RIVALS):
+        rivals.append(Racer(nm, col, lanes[i], dists[i], base, skill, tint_frames(boat_frames, tint)))
+    s.P = P
+    s.racers = [P] + rivals
+    s.hyac, s.onc, s.waves, s.parts, s.streaks = [], [], [], [], []
+    s.next_id = 1
+    s.hyac_timer = 3.5
+    s.onc_timer = random.uniform(8, 12)
+    s.storm_phase = "idle"
+    s.storm_timer = random.uniform(13, 18)
+    s.storm_t = 0.0
+    s.storm_k = 0.0
+    s.plan = []
+    s.banner = None
+    s.flash = 0.0
+    s.water_scroll = 0.0
+    s.finish_wait = 0.0
+    s.hint_t = 10.0
+    s.bump_msg_cd = 0.0
+    haat_x = BOW_X - START_GATE_X + round(BS * START_DIST)
+    finish_x = round(BS * RACE_LEN) + BOW_X - FINISH_GATE_X
+    s.finish_world = finish_x
+    s.scenery = [[haat_x, "haat_start"], [finish_x, "haat_finish"], [620, "compound"]]
+    s.next_scn_x = 1100
+    s.scn_idx = 1
+
+
+def set_banner(text, secs=2.0, color=(255, 255, 255)):
+    st.banner = [text, secs, color]
+
+
+def ranking():
+    fin = sorted([b for b in st.racers if b.finish_time is not None], key=lambda b: b.finish_time)
+    rest = sorted([b for b in st.racers if b.finish_time is None], key=lambda b: -b.dist)
+    return fin + rest
+
+
+def spawn_splash(x, y, n):
+    for _ in range(n):
+        st.parts.append([x + random.uniform(-60, 60), y, random.uniform(-2.5, 2.5), random.uniform(-6.5, -1.5),
+                         random.uniform(0.6, 1.2), random.uniform(2.5, 5.5)])
+
+
+def do_capsize(b):
+    if b.capsize_t > 0 or b.finish_time is not None:
+        return
+    b.capsize_t = CAPSIZE_TIME
+    b.boost_t = 0.0
+    sx = int(b.sx())
+    spawn_splash(sx + 200, int(b.y) + 20, 34)
+    if b.is_player:
+        st.flash = 1.0
+        set_banner("CAPSIZED! Hold on...", 2.6, (255, 120, 100))
+
+
+def racer_rect(b):
+    return pygame.Rect(int(b.sx()) + 30, int(b.y) - 18, 355, 38)
+
+
+def lane_free(b, lane, margin=470):
+    for o in st.racers:
+        if o is b or o.lane != lane:
+            continue
+        if abs(o.dist - b.dist) * WS < margin:
+            return False
+    return True
+
+
+def notices(b, oid):
+    if oid not in b.rolls:
+        b.rolls[oid] = random.random() < b.skill
+    return b.rolls[oid]
+
+
+def ai_think(b):
+    s = st
+    b.follow_cap = None
+    if b.capsize_t > 0 or b.finish_time is not None:
+        return
+    front = b.sx() + BOAT_W
+    ahead, agap = None, 1e9
+    for o in s.racers:
+        if o is b or o.lane != b.lane:
+            continue
+        gap = (o.dist - b.dist) * WS
+        if 0 < gap < 520 and gap < agap:
+            ahead, agap = o, gap
+    danger = set()
+    for o in s.onc:
+        if front <= o["x"] <= front + 620 and notices(b, o["id"]):
+            danger.add(o["lane"])
+    for w in s.waves:
+        if front <= w["x"] <= front + 700 and notices(b, w["id"]):
+            danger.add(w["lane"])
+    for h in s.hyac:
+        if front <= h["x"] <= front + 360 and notices(b, h["id"]):
+            danger.add(h["lane"])
+    blocked = ahead is not None and agap < 470
+    if (b.lane in danger or blocked) and b.lane_cd <= 0:
+        cands = [l for l in (b.lane - 1, b.lane + 1) if 0 <= l < len(LANES) and l not in danger and lane_free(b, l)]
+        if cands:
+            b.lane = random.choice(cands)
+            b.lane_cd = 0.9
+            return
+    if blocked:
+        b.follow_cap = ahead.speed * 0.98
+
+
+def make_plan():
+    lanes_all = [0, 1, 2]
+    first = set(random.sample(lanes_all, 1 if random.random() < 0.6 else 2))
+    rest = [l for l in lanes_all if l not in first] or lanes_all
+    second = set(random.sample(rest, 1))
+    if random.random() < 0.35:
+        second.add(random.choice(lanes_all))
+    if len(second) >= 3:
+        second.pop()
+    return [{"at": 2.8, "lanes": first, "done": False}, {"at": 4.6, "lanes": second, "done": False}]
+
+
+def update_racer(b, dt, f):
+    s = st
+    P = s.P
+    racing = s.mode in ("racing", "finished", "results")
+    b.capsize_t = max(0.0, b.capsize_t - dt)
+    b.slow_t = max(0.0, b.slow_t - dt)
+    b.boost_t = max(0.0, b.boost_t - dt)
+    b.lane_cd = max(0.0, b.lane_cd - dt)
+    b.bump_cd = max(0.0, b.bump_cd - dt)
+
+    interval = 0.28 if (b.boost_t > 0 or b.burst_t > 0) else 0.42
+    b.frame_t += dt * (1.0 if s.mode != "ready" else 0.35)
+    if b.frame_t >= interval:
+        b.frame_t = 0.0
+        b.frame_idx = 1 - b.frame_idx
+
+    accel = 0.10
+    if not racing:
+        target = 0.0
+    elif b.finish_time is not None:
+        target, accel = 0.0, 0.03
+    elif b.capsize_t > 0:
+        target, accel = 0.0, 0.12
+    else:
+        if b.is_player:
+            target = b.base + (3.2 if b.boost_t > 0 else 0.0)
+            accel = 0.12
+        else:
+            rhythm = math.sin(s.clock * 0.9 + b.phase) * 0.10
+            gap = P.dist - b.dist
+            rubber = 0.14 if gap > 1100 else (-0.14 if gap < -1100 else 0.0)
+            b.next_burst -= dt
+            if b.next_burst <= 0:
+                b.burst_t = 1.3
+                b.next_burst = random.uniform(7, 13)
+            b.burst_t = max(0.0, b.burst_t - dt)
+            target = b.base + rhythm + rubber + (0.9 if b.burst_t > 0 else 0.0)
+            if b.follow_cap is not None:
+                target = min(target, b.follow_cap)
+        target *= 1.0 - 0.07 * s.storm_k
+        if b.slow_t > 0:
+            target *= 0.55
+    b.speed += (target - b.speed) * min(1.0, accel * f)
+    b.dist += b.speed * f
+    b.y += (LANES[b.lane] - b.y) * min(1.0, (0.18 if b.is_player else 0.10) * f)
+    if b.is_player and racing and b.finish_time is None:
+        if b.boost_t <= 0:
+            b.stamina = min(100.0, b.stamina + 14.0 * dt)
+    if racing and b.finish_time is None and b.dist >= RACE_LEN:
+        b.finish_time = s.clock
+
+
+def step(dt):
+    s = st
+    P = s.P
+    f = dt * 60.0
+    racing = s.mode in ("racing", "finished", "results")
+
+    if s.mode == "countdown":
+        s.cd -= dt
+        if s.cd <= 0:
+            s.mode = "racing"
+            s.clock = 0.0
+            set_banner("GO!", 1.0, (255, 235, 120))
+    if racing:
+        s.clock += dt
+        s.hint_t = max(0.0, s.hint_t - dt)
+
+    for b in s.racers:
+        if not b.is_player and racing:
+            ai_think(b)
+        update_racer(b, dt, f)
+
+    water_px = P.speed * WS * f
+
+    # ---- kochuripana ----
+    if s.mode == "racing":
+        s.hyac_timer -= dt
+        if s.hyac_timer <= 0 and 150 < P.dist < RACE_LEN - 800:
+            s.hyac_timer = random.uniform(1.8, 3.4)
+            s.hyac.append({"x": float(WIDTH + 60), "lane": random.randint(0, len(LANES) - 1), "id": new_id()})
+    for h in s.hyac[:]:
+        h["x"] -= water_px
+        hr = pygame.Rect(int(h["x"]) + 6, LANES[h["lane"]] - 12, HYACINTH_W - 12, 36)
+        hit = False
+        for b in s.racers:
+            if b.capsize_t <= 0 and racer_rect(b).colliderect(hr):
+                b.slow_t = 0.9
+                b.boost_t = 0.0
+                hit = True
+        if hit or h["x"] < -140:
+            s.hyac.remove(h)
+
+    # ---- samne-asha nouka ----
+    if s.mode == "racing":
+        s.onc_timer -= dt
+        if s.onc_timer <= 0 and 400 < P.dist < RACE_LEN - 900:
+            s.onc_timer = random.uniform(6, 11)
+            s.onc.append({"x": float(WIDTH + 140), "lane": random.randint(0, len(LANES) - 1),
+                          "v": random.uniform(2.0, 3.2), "img": random.choice(onc_imgs), "id": new_id(), "hit": set()})
+    for o in s.onc[:]:
+        o["x"] -= water_px + o["v"] * f
+        orc = pygame.Rect(int(o["x"]) + 14, LANES[o["lane"]] - 16, OW - 28, 44)
+        for i, b in enumerate(s.racers):
+            if i in o["hit"] or b.capsize_t > 0:
+                continue
+            if racer_rect(b).colliderect(orc):
+                o["hit"].add(i)
+                b.slow_t = 1.6 if b.is_player else 1.0
+                b.boost_t = 0.0
+                b.speed *= 0.45
+                if b.is_player:
+                    set_banner("CRASH! Samne nouka!", 1.6, (255, 170, 90))
+                    s.flash = 0.5
+        if o["x"] < -OW - 60:
+            s.onc.remove(o)
+
+    # ---- jhor + boro dheu ----
+    sp = s.storm_phase
+    if s.mode == "racing":
+        if sp == "idle":
+            s.storm_timer -= dt
+            if s.storm_timer <= 0 and P.dist < RACE_LEN - 3500:
+                s.storm_phase = "warn"
+                s.storm_t = 0.0
+                s.plan = make_plan()
+                set_banner("STORM! Big waves coming - switch lane!", 3.0, (255, 150, 130))
+        else:
+            s.storm_t += dt
+            for item in s.plan:
+                if not item["done"] and s.storm_t >= item["at"]:
+                    item["done"] = True
+                    s.storm_phase = "active"
+                    for lane in item["lanes"]:
+                        s.waves.append({"x": float(WIDTH + 140), "lane": lane, "id": new_id()})
+            if all(i["done"] for i in s.plan) and s.storm_t > s.plan[-1]["at"] + 3.5:
+                s.storm_phase = "idle"
+                s.plan = []
+                s.storm_timer = random.uniform(14, 22)
+    elif s.storm_phase != "idle":
+        s.storm_phase = "idle"
+        s.plan = []
+    target_k = 1.0 if s.storm_phase != "idle" else 0.0
+    s.storm_k += max(-0.5 * dt, min(0.5 * dt, target_k - s.storm_k))
+
+    for w in s.waves[:]:
+        w["x"] -= water_px + 4.2 * f
+        wr = pygame.Rect(int(w["x"]) + 30, LANES[w["lane"]] - 34, 200, 76)
+        for b in s.racers:
+            if b.capsize_t <= 0 and b.finish_time is None and racer_rect(b).colliderect(wr):
+                do_capsize(b)
+        if w["x"] < -WAVE_W - 40:
+            s.waves.remove(w)
+
+    # ---- player nouka-r sathe rival-er dhakka ----
+    if racing:
+        for b in s.racers[1:]:
+            if b.bump_cd <= 0 and P.bump_cd <= 0 and b.capsize_t <= 0 and P.capsize_t <= 0 \
+                    and abs(b.y - P.y) < 34 and abs(b.sx() - P.sx()) < 380:
+                b.bump_cd = P.bump_cd = 1.2
+                b.slow_t = max(b.slow_t, 0.7)
+                P.slow_t = max(P.slow_t, 0.7)
+                set_banner("Bump! Nouka-te dhakka", 1.0, (255, 220, 150))
+
+    # ---- finish ----
+    if s.mode == "racing" and P.finish_time is not None:
+        s.mode = "finished"
+        s.finish_wait = 0.0
+        place = ranking().index(P) + 1
+        set_banner("FINISH!  You came %s" % ("1st", "2nd", "3rd", "4th")[min(place, 4) - 1], 6.0, (255, 235, 120))
+    if s.mode == "finished":
+        s.finish_wait += dt
+        done = all(b.finish_time is not None for b in s.racers)
+        if (done and s.finish_wait > 2.0) or s.finish_wait > 10.0:
+            s.mode = "results"
+
+    # ---- scenery spawn (par-er bari-ghor) ----
+    scroll = BS * P.dist
+    limit = round(scroll) + WIDTH + 80
+    while s.next_scn_x <= limit and s.next_scn_x < s.finish_world - 520:
+        kind = SCENERY_SEQUENCE[s.scn_idx % len(SCENERY_SEQUENCE)]
+        s.scn_idx += 1
+        s.scenery.append([int(s.next_scn_x), kind])
+        img = SCENERY_ASSETS.get(kind)
+        s.next_scn_x += (img.get_width() if img else 120) + random.randint(60, 220)
+    for item in s.scenery[:]:
+        img = SCENERY_ASSETS.get(item[1])
+        if item[0] - round(scroll) < -((img.get_width() if img else 200) + 60):
+            s.scenery.remove(item)
+
+    # ---- misc: megh, pakhi, nodir sroto, particle ----
+    s.water_scroll += P.speed * 0.6 * f + 2.5 * s.storm_k * f
+    for c in clouds:
+        c[0] -= (c[2] + P.speed * 0.08 + 1.2 * s.storm_k) * f
+        if c[0] < -400:
+            c[0] = float(WIDTH + random.randint(40, 140))
+            c[1] = float(random.randint(20, max(32, int(HEIGHT * 0.12))))
+    s.bird_timer = getattr(s, "bird_timer", 150) - f
+    if s.bird_timer <= 0:
+        s.bird_timer = random.randint(240, 400)
+        sy = random.randint(28, max(40, int(HEIGHT * 0.18)))
+        for i in range(random.randint(3, 6)):
+            birds.append([float(WIDTH + 30 + i * 28), float(sy + (i % 2) * 14 - 7), random.uniform(0, 6.28), random.uniform(2.2, 3.0)])
+    for bd in birds[:]:
+        bd[0] -= (bd[3] + P.speed * 0.15) * f
+        bd[2] += 0.22 * f
+        if bd[0] < -40:
+            birds.remove(bd)
+    for p in s.parts[:]:
+        p[0] += (p[2] - P.speed * WS) * f
+        p[1] += p[3] * f
+        p[3] += 0.35 * f
+        p[4] -= dt
+        if p[4] <= 0:
+            s.parts.remove(p)
+    if s.banner:
+        s.banner[1] -= dt
+        if s.banner[1] <= 0:
+            s.banner = None
+    s.flash = max(0.0, s.flash - dt * 1.6)
+
+
+# =====================================================================
+#  RENDER
+# =====================================================================
+birds = []
+_storm_ov = None
+
+
+def draw_racer(b):
+    s = st
+    sx = int(b.sx())
+    if sx > WIDTH + 10 or sx + BOAT_W < -10:
+        return
+    bob = math.sin(wave_phase * (2.2 if b.boost_t > 0 else 1.4) + b.phase) * 4
+    by = int(b.y + bob)
+    fr = b.frames[b.frame_idx]
+    if b.capsize_t > 0:
+        el = CAPSIZE_TIME - b.capsize_t
+
+        def ease(t):
+            t = max(0.0, min(1.0, t))
+            return t * t * (3 - 2 * t)
+
+        if el < 0.8:
+            th = math.pi * ease(el / 0.8)
+        elif el < 2.6:
+            th = math.pi
+        else:
+            th = math.pi + math.pi * ease((el - 2.6) / 0.8)
+        sy = math.cos(th)
+        h = max(3, int(BOAT_H * abs(sy)))
+        img = pygame.transform.smoothscale(fr, (BOAT_W, h))
+        if sy < 0:
+            img = pygame.transform.flip(img, False, True)
+        sink = 14 * math.sin(math.pi * min(1.0, el / CAPSIZE_TIME))
+        cy = by + 30 - BOAT_H / 2 + sink
+        screen.blit(img, (sx, int(cy - h / 2)))
+        for k in range(3):  # foena
+            pygame.draw.ellipse(screen, (235, 246, 250), (sx + 40 + k * 110 + int(math.sin(wave_phase + k) * 6), int(by + 22 + sink * 0.4), 90, 12), 2)
+    else:
+        screen.blit(fr, (sx, by + 30 - BOAT_H))
+    if not b.is_player and sx < WIDTH and b.capsize_t <= 0:
+        px, py = sx + BOAT_W - 40, by + 30 - BOAT_H + 6
+        pygame.draw.line(screen, (70, 50, 30), (px, py), (px, py - 26), 2)
+        pygame.draw.polygon(screen, b.color, [(px, py - 26), (px + 20, py - 20), (px, py - 14)])
+
+
+def draw_hyacinth(h):
+    ox, oy = int(h["x"]), LANES[h["lane"]]
+    if hyacinth_img:
+        screen.blit(hyacinth_img, (ox, oy + 12 - hyacinth_img.get_height()))
+    else:
+        pygame.draw.ellipse(screen, HYACINTH_GREEN, (ox, oy - 12, HYACINTH_W, 36))
+
+
+def draw_oncoming(o):
+    x = int(o["x"])
+    bob = math.sin(wave_phase * 1.2 + o["id"]) * 3
+    screen.blit(o["img"], (x, int(LANES[o["lane"]] + 30 + bob - OB)))
+
+
+def draw_wave(w):
+    img = wave_imgs[int(wave_phase * 1.6) % 2]
+    bob = math.sin(wave_phase * 2 + w["id"]) * 3
+    screen.blit(img, (int(w["x"]), int(LANES[w["lane"]] + 36 + bob - WAVE_H)))
+
+
+def draw_waterline(target, kind):
+    P = st.P
+    x = int(BOW_X + (target - P.dist) * WS)
+    if x < -20 or x > WIDTH + 20:
+        return
+    y0, y1 = river_y + 8, HEIGHT
+    if kind == "finish":
+        for i, y in enumerate(range(y0, y1, 10)):
+            for j in range(2):
+                col = (20, 20, 20) if (i + j) % 2 == 0 else (245, 245, 245)
+                pygame.draw.rect(screen, col, (x - 8 + j * 8, y, 8, 10))
+    else:
+        for y in range(y0, y1, 14):
+            pygame.draw.line(screen, (250, 250, 250), (x, y), (x, y + 8), 4)
+    for i, y in enumerate(range(y0 + 20, y1, 64)):
+        pygame.draw.circle(screen, (225, 60, 50) if i % 2 == 0 else (250, 250, 250), (x, y), 7)
+        pygame.draw.circle(screen, (60, 40, 30), (x, y), 7, 1)
+
+
+def ordinal(n):
+    return ("1st", "2nd", "3rd", "4th")[max(0, min(3, n - 1))]
+
+
+def fmt_time(t):
+    return "%02d:%04.1f" % (int(t // 60), t % 60)
+
+
+def render():
+    global _storm_ov
+    s = st
+    P = s.P
+    scroll = round(BS * P.dist)
+
+    screen.blit(sky_surf, (0, 0))
+    for c in clouds:
+        if cloud_img:
+            screen.blit(cloud_img, (int(c[0]), int(c[1])))
+        else:
+            pygame.draw.ellipse(screen, (245, 250, 255), (int(c[0]), int(c[1]), 140, 42))
+    for bd in birds:
+        draw_bird(int(bd[0]), int(bd[1]), bd[2])
+
+    # nodi
+    if water_strip:
+        wsw = water_w * 2
+        woff = round(s.water_scroll) % wsw
+        for tx in range(-woff, WIDTH, wsw):
+            screen.blit(water_strip, (tx, water_y))
+    else:
+        pygame.draw.rect(screen, RIVER_BLUE, (0, river_y, WIDTH, HEIGHT - river_y))
+
+    # jhor-er age-r shotorkota: ghor lane gulo lal hoye jhilik mare
+    # par
+    if bank_strip:
+        strip_w = bank_w * 2
+        off = scroll % strip_w
+        for tx in range(-off, WIDTH, strip_w):
+            screen.blit(bank_strip, (tx, bank_y))
+    else:
+        pygame.draw.rect(screen, BANK_TOP, (0, river_y - int(HEIGHT * 0.13), WIDTH, int(HEIGHT * 0.13)))
+    for item in s.scenery:
+        sx = item[0] - scroll
+        img = SCENERY_ASSETS.get(item[1])
+        if img and -img.get_width() < sx < WIDTH:
+            screen.blit(img, (sx, ground_y - img.get_height() + SCENERY_OFFSETS.get(item[1], 10)))
+
+    # start / finish line (jole)
+    draw_waterline(0.0, "start")
+    draw_waterline(RACE_LEN, "finish")
+
+    # nouka, kochuripana, samne-asha nouka, dheu: lane onujayi gotha
+    items = []
+    for h in s.hyac:
+        items.append((LANES[h["lane"]] - 2, draw_hyacinth, h))
+    for b in s.racers:
+        items.append((b.y, draw_racer, b))
+    for o in s.onc:
+        items.append((LANES[o["lane"]] + 1, draw_oncoming, o))
+    for w in s.waves:
+        items.append((LANES[w["lane"]] + 6, draw_wave, w))
+    items.sort(key=lambda it: it[0])
+    for _, fn, obj in items:
+        fn(obj)
+
+    for p in s.parts:
+        pygame.draw.circle(screen, (235, 246, 250), (int(p[0]), int(p[1])), max(1, int(p[5] * min(1.0, p[4] * 2))))
+
+    # samne ki ashche sheta dekhate warning
+    if s.mode in ("racing",):
+        for o in s.onc:
+            if WIDTH - 10 <= o["x"] <= WIDTH + 560:
+                pulse = 1 + 0.25 * math.sin(s.clock * 12)
+                cy = LANES[o["lane"]]
+                r = int(18 * pulse)
+                pygame.draw.polygon(screen, (255, 176, 40), [(WIDTH - 30, cy - r), (WIDTH - 10, cy + r * 0.7), (WIDTH - 50, cy + r * 0.7)])
+                draw_text("!", hud_font, (40, 25, 10), (WIDTH - 30, cy + 3), center=True, shadow=False)
+
+    # jhor: aakash kalo + hawar dag
+    if s.storm_k > 0.01:
+        if _storm_ov is None or _storm_ov.get_size() != (WIDTH, HEIGHT):
+            _storm_ov = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+        _storm_ov.fill((22, 34, 60, int(90 * s.storm_k)))
+        want = int(38 * s.storm_k)
+        while len(s.streaks) < want:
+            s.streaks.append([random.uniform(0, WIDTH), random.uniform(10, HEIGHT - 10), random.uniform(60, 130), random.uniform(24, 40)])
+        while len(s.streaks) > want:
+            s.streaks.pop()
+        for k in s.streaks:
+            k[0] -= k[3]
+            if k[0] + k[2] < 0:
+                k[0] = WIDTH + random.uniform(0, 200)
+                k[1] = random.uniform(10, HEIGHT - 10)
+            pygame.draw.line(_storm_ov, (240, 248, 255, 150), (int(k[0]), int(k[1])), (int(k[0] + k[2]), int(k[1])), 2)
+        screen.blit(_storm_ov, (0, 0))
+    elif s.streaks:
+        s.streaks.clear()
+
+    # jhor-er age-r shotorkota: porer dheu-er lane gulo lal hoye jhilik mare
+    if s.plan:
+        pend = set()
+        for item in s.plan:
+            if not item["done"]:
+                pend = item["lanes"]
+                break
+        if pend:
+            a = int(70 + 45 * math.sin(s.clock * 10))
+            band = pygame.Surface((WIDTH, 84), pygame.SRCALPHA)
+            band.fill((255, 70, 50, a))
+            for l in pend:
+                screen.blit(band, (0, LANES[l] - 46))
+                pr = int(18 * (1 + 0.25 * math.sin(s.clock * 12)))
+                cy = LANES[l]
+                pygame.draw.polygon(screen, (255, 70, 50), [(WIDTH - 30, cy - pr), (WIDTH - 10, cy + pr * 0.7), (WIDTH - 50, cy + pr * 0.7)])
+                pygame.draw.polygon(screen, (255, 255, 255), [(WIDTH - 30, cy - pr), (WIDTH - 10, cy + pr * 0.7), (WIDTH - 50, cy + pr * 0.7)], 2)
+                draw_text("!", hud_font, (255, 255, 255), (WIDTH - 30, cy + 3), center=True, shadow=False)
+
+    if s.flash > 0:
+        fl = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+        fl.fill((255, 255, 255, int(110 * min(1.0, s.flash))))
+        screen.blit(fl, (0, 0))
+
+    # ---------------- HUD ----------------
+    order = ranking()
+    place = order.index(P) + 1
+    t_show = P.finish_time if P.finish_time is not None else (s.clock if s.mode != "ready" and s.mode != "countdown" else 0.0)
+    panel((10, 8, 200, 64), 130)
+    draw_text("Position  %s / 4" % ordinal(place), hud_font, (255, 255, 255), (22, 14))
+    draw_text("Time  " + fmt_time(t_show), hud_font, (255, 235, 150), (22, 42))
+
+    # mini race track + standings (dan dike)
+    panel((WIDTH - 300, 8, 290, 128), 130)
+    x0, x1, ty = WIDTH - 280, WIDTH - 30, 30
+    pygame.draw.line(screen, (230, 230, 230), (x0, ty), (x1, ty), 3)
+    pygame.draw.rect(screen, (245, 245, 245), (x0 - 2, ty - 8, 3, 16))
+    for i in range(4):
+        pygame.draw.rect(screen, (20, 20, 20) if i % 2 == 0 else (245, 245, 245), (x1, ty - 8 + i * 4, 4, 4))
+    for b in reversed(s.racers):
+        fr = max(0.0, min(1.0, b.dist / RACE_LEN))
+        px = int(x0 + (x1 - x0) * fr)
+        if b.is_player:
+            pygame.draw.circle(screen, (255, 255, 255), (px, ty), 9)
+        pygame.draw.circle(screen, b.color, (px, ty), 6 if not b.is_player else 7)
+    for i, b in enumerate(order):
+        yy = 50 + i * 20
+        pygame.draw.circle(screen, b.color, (WIDTH - 280, yy + 8), 5)
+        col = (255, 245, 170) if b.is_player else (235, 240, 245)
+        draw_text("%d.  %s" % (i + 1, b.name), small_font, col, (WIDTH - 268, yy), shadow=False)
+        if b.finish_time is not None:
+            draw_text(fmt_time(b.finish_time), small_font, col, (WIDTH - 98, yy), shadow=False)
+
+    # stamina
+    panel((10, HEIGHT - 44, 210, 34), 130)
+    draw_text("STAMINA", small_font, (255, 255, 255), (20, HEIGHT - 35), shadow=False)
+    pygame.draw.rect(screen, (50, 60, 70), (92, HEIGHT - 33, 118, 12), border_radius=4)
+    w = int(118 * P.stamina / 100)
+    if w > 0:
+        pygame.draw.rect(screen, (255, 190, 50) if P.stamina >= 22 else (200, 90, 70), (92, HEIGHT - 33, w, 12), border_radius=4)
+
+    if s.hint_t > 0 and s.mode == "racing":
+        draw_text("UP/DOWN: lane   |   SPACE: boost   |   F11: fullscreen", small_font, (255, 255, 255), (WIDTH // 2, HEIGHT - 20), center=True)
+
+    if s.banner:
+        text, secs, col = s.banner
+        img = mid_font.render(text, True, col)
+        panel((WIDTH // 2 - img.get_width() // 2 - 18, 150, img.get_width() + 36, 52), 150)
+        draw_text(text, mid_font, col, (WIDTH // 2, 176), center=True)
+
+    # ---------------- overlays ----------------
+    if s.mode == "ready":
+        panel((WIDTH // 2 - 330, 130, 660, 250), 175)
+        draw_text("NOUKA BAICH", mid_font, (255, 235, 150), (WIDTH // 2, 168), center=True)
+        draw_text("Gram-Banglar Haat Bazar Ghat theke race shuru!", hud_font, (255, 255, 255), (WIDTH // 2, 208), center=True)
+        draw_text("Jhor-er dheu ar samne-asha nouka theke lane bodle bachun", small_font, (230, 240, 250), (WIDTH // 2, 246), center=True, shadow=False)
+        draw_text("UP / DOWN : lane      SPACE : boost (stamina lage)", small_font, (230, 240, 250), (WIDTH // 2, 274), center=True, shadow=False)
+        if int(pygame.time.get_ticks() / 450) % 2 == 0:
+            draw_text("Press SPACE to start", hud_font, (255, 235, 150), (WIDTH // 2, 330), center=True)
+    elif s.mode == "countdown":
+        n = int(math.ceil(s.cd))
+        draw_text(str(max(1, n)), big_font, (255, 245, 200), (WIDTH // 2, 220), center=True)
+    elif s.mode == "results":
+        panel((WIDTH // 2 - 250, 90, 500, 330), 200)
+        draw_text("RACE RESULT", mid_font, (255, 235, 150), (WIDTH // 2, 126), center=True)
+        for i, b in enumerate(order):
+            yy = 170 + i * 44
+            if b.is_player:
+                panel((WIDTH // 2 - 230, yy - 4, 460, 38), 110, (255, 220, 90))
+            pygame.draw.circle(screen, b.color, (WIDTH // 2 - 200, yy + 14), 8)
+            draw_text("%s   %s" % (ordinal(i + 1), b.name), hud_font, (255, 255, 255), (WIDTH // 2 - 178, yy + 3))
+            tt = fmt_time(b.finish_time) if b.finish_time is not None else "--:--"
+            draw_text(tt, hud_font, (255, 245, 170), (WIDTH // 2 + 110, yy + 3))
+        draw_text("Press SPACE or R to race again", hud_font, (255, 255, 255), (WIDTH // 2, 392), center=True)
+
+    pygame.display.flip()
+
+
+# =====================================================================
+#  FULLSCREEN
+# =====================================================================
+def toggle_fullscreen():
+    global is_fullscreen, screen, WIDTH, HEIGHT, LANES
+    is_fullscreen = not is_fullscreen
+    if is_fullscreen:
+        screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+    else:
+        screen = pygame.display.set_mode((WIN_W, WIN_H))
+    WIDTH, HEIGHT = screen.get_size()
+    LANES = get_lanes(HEIGHT)
+    rebuild_scene()
+    for b in st.racers:
+        b.y = float(LANES[b.lane])
+    st.hyac.clear()
+    st.onc.clear()
+    st.waves.clear()
+    for c in clouds:
+        c[1] = float(min(int(c[1]), max(20, int(HEIGHT * 0.12))))
+
+
+# =====================================================================
+#  MAIN LOOP
+# =====================================================================
+wave_phase = 0.0
+clouds = [[120.0, 32.0, 0.35], [620.0, 58.0, 0.25]]
+new_race()
+
+running = True
+while running:
+    dt = min(clock.tick(60) / 1000.0, 0.05)
+    wave_phase += 0.08 * dt * 60
+
+    for event in pygame.event.get():
+        if event.type == pygame.QUIT:
+            running = False
+        if event.type == pygame.KEYDOWN:
+            P = st.P
+            if event.key == pygame.K_F11:
+                toggle_fullscreen()
+            elif event.key == pygame.K_ESCAPE and is_fullscreen:
+                toggle_fullscreen()
+            elif event.key == pygame.K_r:
+                new_race()
+            elif event.key in (pygame.K_UP, pygame.K_w):
+                if st.mode in ("ready", "countdown", "racing") and P.capsize_t <= 0 and P.lane > 0:
+                    P.lane -= 1
+            elif event.key in (pygame.K_DOWN, pygame.K_s):
+                if st.mode in ("ready", "countdown", "racing") and P.capsize_t <= 0 and P.lane < len(LANES) - 1:
+                    P.lane += 1
+            elif event.key in (pygame.K_SPACE, pygame.K_RETURN):
+                if st.mode == "ready":
+                    st.mode = "countdown"
+                    st.cd = 3.0
+                elif st.mode == "results":
+                    new_race()
+                elif st.mode == "racing" and P.capsize_t <= 0 and P.boost_t <= 0 and P.stamina >= 22:
+                    P.boost_t = 0.37
+                    P.stamina -= 22
+
+    step(dt)
+    render()
+
+pygame.quit()
