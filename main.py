@@ -238,7 +238,7 @@ small_font = pygame.font.Font(None, 22)
 import array
 
 MUSIC_VOL = 0.35                       # bg song-er volume (crowd/wave-er cheye kom, jate sound-gulo shona jay)
-audio = SimpleNamespace(ok=False, muted=False, music=[], wave=None, start=None, end=None, status="Sound: starting...")
+audio = SimpleNamespace(ok=False, muted=False, music=[], wave=None, start=None, end=None, wave_ch=None, status="Sound: starting...")
 keys = {"row": False, "boost": False}  # ENTER (nouka chalano) / SPACE (boost) dhore ache kina
 
 # sound file ei folder gulo-te khuje dekhe (apnar "New folder"-o dhore)
@@ -329,6 +329,17 @@ def play_sfx(snd, vol=1.0):
             ch.set_volume(vol)
 
 
+def play_wave(vol=1.0):
+    """wave_sound: wave ashar somoy baje. age theke baje thakle abar shuru kore na (dhorone dhorone bhenge jay na)."""
+    if not audio.ok or not audio.wave or audio.muted:
+        return
+    if audio.wave_ch is not None and audio.wave_ch.get_busy():
+        return
+    audio.wave_ch = audio.wave.play()
+    if audio.wave_ch:
+        audio.wave_ch.set_volume(vol)
+
+
 def play_track():
     if not audio.ok or not audio.music:
         return
@@ -341,6 +352,7 @@ def play_track():
 
 
 def stop_audio():
+    audio.wave_ch = None
     if audio.ok:
         pygame.mixer.music.stop()
         pygame.mixer.stop()
@@ -982,9 +994,9 @@ def do_capsize(b):
     sx = int(b.sx())
     spawn_splash(sx + BOAT_W // 2, int(b.y) + 20, 34)
     if b.is_player:
-        play_sfx(audio.wave, 1.0)                                 # wave_sound: dheu nouka ulte dile
+        play_wave(1.0)                                            # dheu-te nouka ulte gele (age theke baje thakle chalu thake)
     elif -BOAT_W < sx < WIDTH:
-        play_sfx(audio.wave, 0.4)
+        play_wave(0.5)
     if b.is_player:
         st.flash = 1.0
         set_banner("CAPSIZED! Hold on...", 2.6, (255, 120, 100))
@@ -1178,7 +1190,7 @@ def step(dt):
                 b.boost_t = 0.0
                 b.speed *= 0.45
                 if b.is_player:
-                    set_banner("CRASH! Samne nouka!", 1.6, (255, 170, 90))
+                    set_banner("CRASH! Oncoming boat!", 1.6, (255, 170, 90))
                     s.flash = 0.5
         if o["x"] < -o["img"].get_width() - 60:
             s.onc.remove(o)
@@ -1201,6 +1213,7 @@ def step(dt):
                     s.storm_phase = "active"
                     for lane in item["lanes"]:
                         s.waves.append({"x": float(WIDTH + 140), "lane": lane, "id": new_id()})
+                    play_wave(1.0)                                # wave ashche: sound shuru
             if all(i["done"] for i in s.plan) and s.storm_t > s.plan[-1]["at"] + 3.5:
                 s.storm_phase = "idle"
                 s.plan = []
@@ -1228,7 +1241,7 @@ def step(dt):
                 b.bump_cd = P.bump_cd = 1.2
                 b.slow_t = max(b.slow_t, 0.7)
                 P.slow_t = max(P.slow_t, 0.7)
-                set_banner("Bump! Nouka-te dhakka", 1.0, (255, 220, 150))
+                set_banner("Bump!", 1.0, (255, 220, 150))
 
     # ---- finish ----
     if s.mode == "racing" and P.finish_time is not None:
@@ -1393,6 +1406,164 @@ def ordinal(n):
 
 def fmt_time(t):
     return "%02d:%04.1f" % (int(t // 60), t % 60)
+
+
+# =====================================================================
+#  START CARD + RESULT CARD
+# =====================================================================
+def fit_text(text, fnt, max_w):
+    """text card-er baire jabe na: boro hole ... diye kete dey."""
+    if render_text(text, fnt, (0, 0, 0)).get_width() <= max_w:
+        return text
+    while text and render_text(text + "...", fnt, (0, 0, 0)).get_width() > max_w:
+        text = text[:-1]
+    return text + "..."
+
+
+def draw_text_right(text, fnt, color, right, cy, shadow=False):
+    img = render_text(text, fnt, color)
+    if shadow:
+        screen.blit(render_text(text, fnt, (20, 20, 30)), (right - img.get_width() + 2, cy - img.get_height() // 2 + 2))
+    screen.blit(img, (right - img.get_width(), cy - img.get_height() // 2))
+
+
+def draw_keycap(label, x, cy, min_w=44):
+    img = render_text(label, small_font, (30, 34, 44))
+    w, h = max(min_w, img.get_width() + 24), 28
+    r = pygame.Rect(x, cy - h // 2, w, h)
+    pygame.draw.rect(screen, (30, 36, 50), r.move(0, 3), border_radius=7)
+    pygame.draw.rect(screen, (238, 240, 244), r, border_radius=7)
+    pygame.draw.rect(screen, (150, 160, 180), r, 2, border_radius=7)
+    screen.blit(img, img.get_rect(center=r.center))
+    return r.right
+
+
+def draw_warn_icon(cx, cy, r, col):
+    pts = [(cx, cy - r), (cx + r, cy + r * 0.8), (cx - r, cy + r * 0.8)]
+    pygame.draw.polygon(screen, col, pts)
+    pygame.draw.polygon(screen, (255, 255, 255), pts, 2)
+
+
+def draw_card(rect, alpha=205):
+    panel(rect, alpha, (12, 22, 38), 16)
+    pygame.draw.rect(screen, (120, 150, 190), rect, 2, border_radius=16)
+
+
+def draw_start_card():
+    CW, CH = 700, 510
+    cx0, cy0 = WIDTH // 2 - CW // 2, max(6, (HEIGHT - CH) // 2)
+    card = pygame.Rect(cx0, cy0, CW, CH)
+    draw_card(card)
+    inner = CW - 80                                    # text-er max width (card-er baire jabe na)
+    mid = WIDTH // 2
+    gold, white, soft = (255, 226, 130), (255, 255, 255), (205, 218, 235)
+    line = (90, 115, 150)
+
+    draw_text("NOUKA BAICH", mid_font, gold, (mid, cy0 + 36), center=True)
+    draw_text(fit_text("Race from the Haat Bazar Ghat to the Gram Mela!", small_font, inner), small_font, soft, (mid, cy0 + 66), center=True, shadow=False)
+    pygame.draw.line(screen, line, (cx0 + 40, cy0 + 86), (cx0 + CW - 40, cy0 + 86), 1)
+
+    # ---- controls ----
+    draw_text("CONTROLS", hud_font, gold, (cx0 + 40, cy0 + 98), shadow=False)
+    kx, dx = cx0 + 40, cx0 + 230
+    rows = [
+        (["ENTER"], "Hold to row. Let go and the boat slows down."),
+        (["SPACE"], "Hold (while rowing) to boost. Uses the BOOST bar."),
+        (["UP", "DOWN"], "Change lane (W / S also work)."),
+        (["M"], "Sound on / off."),
+    ]
+    for i, (caps, desc) in enumerate(rows):
+        cy = cy0 + 146 + i * 34
+        x = kx
+        for c in caps:
+            x = draw_keycap(c, x, cy, 72 if len(caps) == 1 else 50) + 8
+        draw_text(fit_text(desc, small_font, cx0 + CW - 40 - dx), small_font, white, (dx, cy - 8), shadow=False)
+
+    pygame.draw.line(screen, line, (cx0 + 40, cy0 + 272), (cx0 + CW - 40, cy0 + 272), 1)
+
+    # ---- hazards ----
+    draw_text("WATCH OUT", hud_font, gold, (cx0 + 40, cy0 + 284), shadow=False)
+    tx = cx0 + 78
+    hz = [
+        ("lane", "A flashing red lane means a big wave is coming. Switch lane!"),
+        ("warn", "Boats come from the front. Change lane to dodge them."),
+        ("wave", "A wave flips your boat and costs you about 3 seconds."),
+        ("flag", "Cross the finish line first to win!"),
+    ]
+    for i, (icon, text) in enumerate(hz):
+        cy = cy0 + 330 + i * 28
+        if icon == "lane":
+            pygame.draw.rect(screen, (230, 70, 55), (cx0 + 44, cy - 8, 24, 16), border_radius=4)
+        elif icon == "warn":
+            draw_warn_icon(cx0 + 56, cy, 10, (255, 176, 40))
+        elif icon == "wave":
+            pygame.draw.circle(screen, (70, 170, 210), (cx0 + 56, cy), 9)
+            pygame.draw.circle(screen, (235, 248, 252), (cx0 + 56, cy - 2), 4)
+        else:
+            pygame.draw.line(screen, (210, 200, 190), (cx0 + 50, cy + 10), (cx0 + 50, cy - 10), 2)
+            pygame.draw.polygon(screen, (0, 140, 90), [(cx0 + 51, cy - 10), (cx0 + 68, cy - 5), (cx0 + 51, cy)])
+        draw_text(fit_text(text, small_font, cx0 + CW - 40 - tx), small_font, white, (tx, cy - 8), shadow=False)
+
+    # ---- footer ----
+    pygame.draw.line(screen, line, (cx0 + 40, cy0 + 440), (cx0 + CW - 40, cy0 + 440), 1)
+    ok = audio.ok and audio.music and audio.wave and audio.start and audio.end
+    status = "Sound and images loaded" if ok else audio.status
+    draw_text(fit_text(status, small_font, inner), small_font, (160, 215, 170) if ok else (255, 170, 150), (mid, cy0 + 458), center=True, shadow=False)
+    if int(pygame.time.get_ticks() / 450) % 2 == 0:
+        draw_text("Press ENTER or SPACE to start", hud_font, gold, (mid, cy0 + 484), center=True)
+
+
+def draw_results_card(order):
+    CW, CH = 580, 440
+    cx0, cy0 = WIDTH // 2 - CW // 2, max(8, (HEIGHT - CH) // 2)
+    card = pygame.Rect(cx0, cy0, CW, CH)
+    draw_card(card, 215)
+    mid = WIDTH // 2
+    gold, white, soft = (255, 226, 130), (255, 255, 255), (170, 188, 212)
+    P = st.P
+
+    draw_text("RACE RESULT", mid_font, gold, (mid, cy0 + 40), center=True)
+    place = order.index(P) + 1
+    if P.finish_time is not None:
+        summary = "You finished %s in %s" % (ordinal(place), fmt_time(P.finish_time))
+    else:
+        summary = "You did not finish"
+    draw_text(fit_text(summary, hud_font, CW - 60), hud_font, white, (mid, cy0 + 82), center=True)
+
+    # ---- table ----
+    c_pos, c_name, c_time, c_gap = cx0 + 58, cx0 + 100, cx0 + CW - 150, cx0 + CW - 36
+    hy = cy0 + 124
+    draw_text("POS", small_font, soft, (c_pos - 16, hy - 9), shadow=False)
+    draw_text("BOAT", small_font, soft, (c_name, hy - 9), shadow=False)
+    draw_text_right("TIME", small_font, soft, c_time, hy)
+    draw_text_right("GAP", small_font, soft, c_gap, hy)
+    pygame.draw.line(screen, (90, 115, 150), (cx0 + 30, hy + 14), (cx0 + CW - 30, hy + 14), 1)
+
+    medals = [(240, 200, 60), (200, 206, 218), (205, 132, 72), (108, 124, 146)]
+    winner_t = order[0].finish_time
+    for i, b in enumerate(order):
+        cy = cy0 + 172 + i * 54
+        if b is P:
+            panel((cx0 + 22, cy - 24, CW - 44, 48), 120, (255, 205, 80), 12)
+        pygame.draw.circle(screen, medals[min(i, 3)], (c_pos, cy), 16)
+        pygame.draw.circle(screen, (40, 44, 56), (c_pos, cy), 16, 2)
+        draw_text(str(i + 1), hud_font, (30, 34, 44), (c_pos, cy), center=True, shadow=False)
+        pygame.draw.circle(screen, b.color, (c_name + 8, cy), 8)
+        name = "You" if b is P else b.name
+        draw_text(fit_text(name, hud_font, c_time - 90 - (c_name + 26)), hud_font, white, (c_name + 26, cy - 10), shadow=False)
+        if b.finish_time is not None:
+            draw_text_right(fmt_time(b.finish_time), hud_font, (255, 240, 170), c_time, cy)
+            if i == 0 or winner_t is None:
+                gap, gcol = "-", soft
+            else:
+                gap, gcol = "+%.1fs" % (b.finish_time - winner_t), (255, 190, 170)
+        else:
+            draw_text_right("--:--", hud_font, soft, c_time, cy)
+            gap, gcol = "DNF", (255, 150, 140)
+        draw_text_right(gap, hud_font, gcol, c_gap, cy)
+
+    draw_text("Press ENTER, SPACE or R to race again", small_font, gold, (mid, cy0 + CH - 28), center=True, shadow=False)
+
 
 
 def render():
@@ -1590,38 +1761,39 @@ def render():
     order = ranking()
     place = order.index(P) + 1
     t_show = P.finish_time if P.finish_time is not None else (s.clock if s.mode != "ready" and s.mode != "countdown" else 0.0)
-    panel((10, 8, 200, 64), 130)
-    draw_text("Position  %s / 4" % ordinal(place), hud_font, (255, 255, 255), (22, 14))
-    draw_text("Time  " + fmt_time(t_show), hud_font, (255, 235, 150), (22, 42))
+    if s.mode not in ("ready", "results"):
+        panel((10, 8, 200, 64), 130)
+        draw_text("Position  %s / 4" % ordinal(place), hud_font, (255, 255, 255), (22, 14))
+        draw_text("Time  " + fmt_time(t_show), hud_font, (255, 235, 150), (22, 42))
 
-    # mini race track + standings (dan dike)
-    panel((WIDTH - 300, 8, 290, 128), 130)
-    x0, x1, ty = WIDTH - 280, WIDTH - 30, 30
-    pygame.draw.line(screen, (230, 230, 230), (x0, ty), (x1, ty), 3)
-    pygame.draw.rect(screen, (245, 245, 245), (x0 - 2, ty - 8, 3, 16))
-    for i in range(4):
-        pygame.draw.rect(screen, (20, 20, 20) if i % 2 == 0 else (245, 245, 245), (x1, ty - 8 + i * 4, 4, 4))
-    for b in reversed(s.racers):
-        fr = max(0.0, min(1.0, b.dist / RACE_LEN))
-        px = int(x0 + (x1 - x0) * fr)
-        if b.is_player:
-            pygame.draw.circle(screen, (255, 255, 255), (px, ty), 9)
-        pygame.draw.circle(screen, b.color, (px, ty), 6 if not b.is_player else 7)
-    for i, b in enumerate(order):
-        yy = 50 + i * 20
-        pygame.draw.circle(screen, b.color, (WIDTH - 280, yy + 8), 5)
-        col = (255, 245, 170) if b.is_player else (235, 240, 245)
-        draw_text("%d.  %s" % (i + 1, b.name), small_font, col, (WIDTH - 268, yy), shadow=False)
-        if b.finish_time is not None:
-            draw_text(fmt_time(b.finish_time), small_font, col, (WIDTH - 98, yy), shadow=False)
+        # mini race track + standings (dan dike)
+        panel((WIDTH - 300, 8, 290, 128), 130)
+        x0, x1, ty = WIDTH - 280, WIDTH - 30, 30
+        pygame.draw.line(screen, (230, 230, 230), (x0, ty), (x1, ty), 3)
+        pygame.draw.rect(screen, (245, 245, 245), (x0 - 2, ty - 8, 3, 16))
+        for i in range(4):
+            pygame.draw.rect(screen, (20, 20, 20) if i % 2 == 0 else (245, 245, 245), (x1, ty - 8 + i * 4, 4, 4))
+        for b in reversed(s.racers):
+            fr = max(0.0, min(1.0, b.dist / RACE_LEN))
+            px = int(x0 + (x1 - x0) * fr)
+            if b.is_player:
+                pygame.draw.circle(screen, (255, 255, 255), (px, ty), 9)
+            pygame.draw.circle(screen, b.color, (px, ty), 6 if not b.is_player else 7)
+        for i, b in enumerate(order):
+            yy = 50 + i * 20
+            pygame.draw.circle(screen, b.color, (WIDTH - 280, yy + 8), 5)
+            col = (255, 245, 170) if b.is_player else (235, 240, 245)
+            draw_text("%d.  %s" % (i + 1, b.name), small_font, col, (WIDTH - 268, yy), shadow=False)
+            if b.finish_time is not None:
+                draw_text(fmt_time(b.finish_time), small_font, col, (WIDTH - 98, yy), shadow=False)
 
-    # stamina
-    panel((10, HEIGHT - 44, 210, 34), 130)
-    draw_text("BOOST", small_font, (255, 255, 255), (20, HEIGHT - 35), shadow=False)
-    pygame.draw.rect(screen, (50, 60, 70), (92, HEIGHT - 33, 118, 12), border_radius=4)
-    w = int(118 * P.stamina / 100)
-    if w > 0:
-        pygame.draw.rect(screen, (255, 190, 50) if P.stamina >= 22 else (200, 90, 70), (92, HEIGHT - 33, w, 12), border_radius=4)
+        # stamina
+        panel((10, HEIGHT - 44, 210, 34), 130)
+        draw_text("BOOST", small_font, (255, 255, 255), (20, HEIGHT - 35), shadow=False)
+        pygame.draw.rect(screen, (50, 60, 70), (92, HEIGHT - 33, 118, 12), border_radius=4)
+        w = int(118 * P.stamina / 100)
+        if w > 0:
+            pygame.draw.rect(screen, (255, 190, 50) if P.stamina >= 22 else (200, 90, 70), (92, HEIGHT - 33, w, 12), border_radius=4)
 
     if s.hint_t > 0 and s.mode == "racing":
         draw_text("HOLD ENTER: row   |   SPACE: boost   |   UP/DOWN: lane   |   M: sound", small_font, (255, 255, 255), (WIDTH // 2, HEIGHT - 20), center=True)
@@ -1640,41 +1812,12 @@ def render():
 
     # ---------------- overlays ----------------
     if s.mode == "ready":
-        panel((WIDTH // 2 - 340, 40, 680, 420), 190)
-        draw_text("NOUKA BAICH", mid_font, (255, 235, 150), (WIDTH // 2, 74), center=True)
-        draw_text("Haat Bazar Ghat theke race shuru - Gram Mela ghate sesh", small_font, (255, 255, 255), (WIDTH // 2, 106), center=True)
-        draw_text("HOW TO PLAY", hud_font, (255, 235, 150), (WIDTH // 2, 146), center=True)
-        lines = [
-            "ENTER dhore rakho = nouka chole (chhere dile dhire dhire thame jay)",
-            "SPACE dhore rakho (ENTER-er sathe) = boost - rival pasha dile chapo",
-            "UP / DOWN (ba W / S) : lane bodlao (start-er age-o bodlate paro)",
-            "Lal lane + ! chinho = oi lane-e boro dheu ashche, onno lane-e sore jao",
-            "Samne theke nouka ashle lane bodle side kato, dheu-te porle nouka ulte jay",
-            "M : sound on/off",
-            "Sobar age finish line paar kore 1st hao!",
-        ]
-        for i, ln in enumerate(lines):
-            draw_text(ln, small_font, (230, 240, 250), (WIDTH // 2, 178 + i * 24), center=True, shadow=False)
-        ok = audio.ok and audio.music and audio.wave and audio.start and audio.end
-        draw_text(audio.status + "   |   " + IMG_STATUS, small_font, (190, 235, 190) if ok else (255, 170, 150), (WIDTH // 2, 366), center=True, shadow=False)
-        draw_text("version: hold-ENTER controls + sound", small_font, (200, 210, 225), (WIDTH // 2, 388), center=True, shadow=False)
-        if int(pygame.time.get_ticks() / 450) % 2 == 0:
-            draw_text("Press ENTER or SPACE to start", hud_font, (255, 235, 150), (WIDTH // 2, 428), center=True)
+        draw_start_card()
     elif s.mode == "countdown":
         n = int(math.ceil(s.cd))
         draw_text(str(max(1, n)), big_font, (255, 245, 200), (WIDTH // 2, 220), center=True)
     elif s.mode == "results":
-        panel((WIDTH // 2 - 250, 90, 500, 330), 200)
-        draw_text("RACE RESULT", mid_font, (255, 235, 150), (WIDTH // 2, 126), center=True)
-        for i, b in enumerate(order):
-            yy = 170 + i * 44
-            if b.is_player:
-                panel((WIDTH // 2 - 230, yy - 4, 460, 38), 110, (255, 220, 90))
-            pygame.draw.circle(screen, b.color, (WIDTH // 2 - 200, yy + 14), 8)
-            draw_text("%s   %s" % (ordinal(i + 1), b.name), hud_font, (255, 255, 255), (WIDTH // 2 - 178, yy + 3))
-            tt = fmt_time(b.finish_time) if b.finish_time is not None else "--:--"
-            draw_text(tt, hud_font, (255, 245, 170), (WIDTH // 2 + 110, yy + 3))
-        draw_text("Press ENTER, SPACE or R to race again", hud_font, (255, 255, 255), (WIDTH // 2, 392), center=True)
+        draw_results_card(order)
 
     pygame.display.flip()
 
