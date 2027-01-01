@@ -7,8 +7,9 @@ import sys
 os.environ.setdefault("SDL_RENDER_SCALE_QUALITY", "linear")
 import pygame
 
+AUDIO_BUF = 4096 if sys.platform == "emscripten" else 512      # browser-e boro buffer: gaan bhenge jay na
 try:
-    pygame.mixer.pre_init(44100, -16, 2, 512)
+    pygame.mixer.pre_init(44100, -16, 2, AUDIO_BUF)
 except pygame.error:
     pass
 pygame.init()
@@ -23,6 +24,14 @@ try:
         screen = pygame.display.set_mode((WIN_W, WIN_H), pygame.SCALED | pygame.RESIZABLE, vsync=1)
 except (pygame.error, TypeError):
     screen = pygame.display.set_mode((WIN_W, WIN_H))
+try:                                                      # shuru-te-i "Loading" dekhao (browser-e build-er shomoy kalo screen na thake)
+    _lf = pygame.font.Font(None, 44)
+    screen.fill((14, 30, 50))
+    _t = _lf.render("Loading Nouka Baich...", True, (255, 226, 130))
+    screen.blit(_t, _t.get_rect(center=(WIN_W // 2, WIN_H // 2)))
+    pygame.display.flip()
+except Exception:
+    pass
 WIDTH, HEIGHT = screen.get_size()
 
 pygame.display.set_caption("Bangla Nouka Baich - Side View")
@@ -239,6 +248,7 @@ import array
 
 MUSIC_VOL = 0.35                       # bg song-er volume (crowd/wave-er cheye kom, jate sound-gulo shona jay)
 audio = SimpleNamespace(ok=False, muted=False, music=[], wave=None, start=None, end=None, wave_ch=None, status="Sound: starting...")
+SHOW_FPS = [False]                      # F3 chaple FPS dekhay
 keys = {"row": False, "boost": False}  # ENTER (nouka chalano) / SPACE (boost) dhore ache kina
 
 # sound file ei folder gulo-te khuje dekhe (apnar "New folder"-o dhore)
@@ -289,7 +299,7 @@ def apply_volume():
 def init_audio():
     try:
         if not pygame.mixer.get_init():
-            pygame.mixer.init(44100, -16, 2, 512)
+            pygame.mixer.init(44100, -16, 2, AUDIO_BUF)
         pygame.mixer.set_num_channels(12)
     except pygame.error:
         audio.status = "Sound: no audio device found"
@@ -610,10 +620,14 @@ def build_haat(kind):
     return pygame.transform.smoothscale(surf, (HAAT_W, HAAT_H))
 
 
-haat_start_img = build_haat("start")
-haat_finish_img = build_haat("finish")
-SCENERY_ASSETS["haat_start"] = haat_start_img
-SCENERY_ASSETS["haat_finish"] = haat_finish_img
+def _has_asset(name):
+    return os.path.exists(os.path.join(ASSETS_DIR, name))
+
+
+if not _has_asset("starting_point.png"):
+    SCENERY_ASSETS["haat_start"] = build_haat("start")
+if not _has_asset("ending_point.png"):
+    SCENERY_ASSETS["haat_finish"] = build_haat("finish")
 SCENERY_OFFSETS["haat_start"] = 12
 SCENERY_OFFSETS["haat_finish"] = 12
 
@@ -702,7 +716,7 @@ def make_country_boat(kind, sail_col, seed):
     return pygame.transform.smoothscale(surf, (OW, OH)).convert_alpha()
 
 
-onc_imgs = [
+onc_imgs = [] if _has_asset("small_boat.png") else [
     make_country_boat("sail", (238, 224, 192), 1),
     make_country_boat("sail", (236, 196, 150), 2),
     make_country_boat("chhoi", (0, 0, 0), 3),
@@ -758,7 +772,7 @@ def make_wave(seed):
     return pygame.transform.smoothscale(grad, (WAVE_W, WAVE_H)).convert_alpha()
 
 
-wave_imgs = [make_wave(1), make_wave(2)]
+wave_imgs = [] if _has_asset("wave.png") else [make_wave(1), make_wave(2)]
 _wave_src = load_image("wave.png")
 if _wave_src is not None:                                         # wave.png thakle sheta-i dheu
     WAVE_W = 240
@@ -844,7 +858,9 @@ def build_landmarks():
             y = cliff_screen - round((cliff - top) / sc * ks)
             LANDMARKS[kind] = {"surf": surf, "y": y, "gate_x": round(info["gate"] * ks)}
         else:                                                       # image na thakle code-e aka ghat
-            img = SCENERY_ASSETS[kind]
+            img = SCENERY_ASSETS.get(kind)
+            if img is None:
+                img = SCENERY_ASSETS[kind] = build_haat("start" if kind == "haat_start" else "finish")
             gx = START_GATE_X if kind == "haat_start" else FINISH_GATE_X
             LANDMARKS[kind] = {"surf": img, "y": ground_y - img.get_height() + 12, "gate_x": gx}
 
@@ -1819,6 +1835,8 @@ def render():
     elif s.mode == "results":
         draw_results_card(order)
 
+    if SHOW_FPS[0]:
+        draw_text("FPS %d" % clock.get_fps(), small_font, (255, 255, 120), (WIDTH - 90, HEIGHT - 24))
     pygame.display.flip()
 
 
@@ -1861,7 +1879,7 @@ async def main():
     new_race()
     running = True
     while running:
-        dt = min(clock.tick(120) / 1000.0, 0.05)
+        dt = min(clock.tick(0 if IS_WEB else 120) / 1000.0, 0.05)     # browser paced (requestAnimationFrame), tai delay nai
         wave_phase += 0.08 * dt * 60
 
         for event in pygame.event.get():
@@ -1889,6 +1907,8 @@ async def main():
                     new_race()
                 elif k == pygame.K_m:
                     toggle_mute()
+                elif k == pygame.K_F3:
+                    SHOW_FPS[0] = not SHOW_FPS[0]
                 elif k in (pygame.K_UP, pygame.K_w):
                     change_lane(P, -1)
                 elif k in (pygame.K_DOWN, pygame.K_s):

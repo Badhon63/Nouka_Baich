@@ -1,4 +1,11 @@
+"""Browser (pygbag) build-er jonno ekta chhoto 'web_build/' folder banay.
 
+  python build_web.py        (ba: python tools/build_web.py, jodi tools/ folder-e thake)
+
+- main.py copy kore
+- shudhu game-e je image gulo lage segulo niye, adha size-e chhoto kore
+- sound (mp3) gulo ogg-te convert kore (browser-e mp3 chole na). ffmpeg lagbe ba `pip install imageio-ffmpeg`.
+"""
 import os
 import shutil
 import subprocess
@@ -42,10 +49,34 @@ def find_sound(names):
     return None
 
 
+def get_ffmpeg():
+    """system-e ffmpeg thakle sheta, na thakle `pip install imageio-ffmpeg`-er bhitorer ffmpeg."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def to_ogg(ffmpeg, src, dst):
+    base = [ffmpeg, "-y", "-loglevel", "error", "-i", src, "-vn", "-ac", "2", "-ar", "44100"]
+    for codec in (["-c:a", "libvorbis", "-q:a", "3"], ["-c:a", "vorbis", "-strict", "-2", "-b:a", "128k"]):
+        r = subprocess.run(base + codec + [dst], capture_output=True, text=True)
+        if r.returncode == 0 and os.path.exists(dst):
+            return True
+    print("ffmpeg error:", r.stderr.strip()[:300])
+    return False
+
+
 def convert_sounds():
     os.makedirs(os.path.join(OUT, "assets", "sounds"), exist_ok=True)
-    if shutil.which("ffmpeg") is None:
-        print("WARNING: ffmpeg nai - sound web build-e jabe na (ffmpeg install korun)")
+    ffmpeg = get_ffmpeg()
+    if ffmpeg is None:
+        print("WARNING: ffmpeg paoa jay ni - sound web build-e jabe na.")
+        print("         Solution: pip install imageio-ffmpeg   (tarpor abar ei script chalan)")
         return
     total = 0
     for out_name, names in SOUNDS.items():
@@ -54,17 +85,27 @@ def convert_sounds():
             print("missing sound (skipped):", out_name)
             continue
         dst = os.path.join(OUT, "assets", "sounds", out_name + ".ogg")
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-vn", "-ac", "2", "-ar", "44100",
-                        "-c:a", "libvorbis", "-q:a", "3", dst], check=True)
-        total += os.path.getsize(dst)
+        if to_ogg(ffmpeg, src, dst):
+            total += os.path.getsize(dst)
     print("sounds ready: %.1f MB" % (total / 1e6))
+
+
+def copy_main():
+    """main.py web_build-e copy kore, kintu Bengali comment/docstring bad diye (shudhu ASCII).
+    Karon Windows-e pygbag main.py-ke cp1252 dhore pore ar non-ASCII char-e UnicodeDecodeError dey."""
+    with open(os.path.join(ROOT, "main.py"), encoding="utf-8") as f:
+        src = f.read()
+    ascii_src = src.encode("ascii", "ignore").decode("ascii")
+    compile(ascii_src, "main.py", "exec")                  # kete felar por-o code thik ache kina
+    with open(os.path.join(OUT, "main.py"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(ascii_src)
 
 
 def main():
     if os.path.isdir(OUT):
         shutil.rmtree(OUT)
     os.makedirs(os.path.join(OUT, "assets"))
-    shutil.copy(os.path.join(ROOT, "main.py"), os.path.join(OUT, "main.py"))
+    copy_main()
     total = 0
     for name in USED:
         src = os.path.join(ROOT, "assets", name)
