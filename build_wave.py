@@ -1,6 +1,6 @@
 """Browser (pygbag) build-er jonno ekta chhoto 'web_build/' folder banay.
 
-  python tools/build_web.py
+  python build_web.py        (ba: python tools/build_web.py, jodi tools/ folder-e thake)
 
 - main.py copy kore
 - shudhu game-e je image gulo lage segulo niye, adha size-e chhoto kore
@@ -13,7 +13,9 @@ import sys
 
 from PIL import Image
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+# build_web.py nouka/ folder-e (main.py-er pashe) thakle ba tools/ folder-e thakle, duto-tei kaj kore
+ROOT = HERE if os.path.exists(os.path.join(HERE, "main.py")) else os.path.dirname(HERE)
 OUT = os.path.join(ROOT, "web_build")
 SCALE = 0.5
 
