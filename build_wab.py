@@ -1,11 +1,4 @@
-"""Browser (pygbag) build-er jonno ekta chhoto 'web_build/' folder banay.
 
-  python build_web.py        (ba: python tools/build_web.py, jodi tools/ folder-e thake)
-
-- main.py copy kore
-- shudhu game-e je image gulo lage segulo niye, adha size-e chhoto kore
-- sound (mp3) gulo ogg-te convert kore (browser-e mp3 chole na). ffmpeg lagbe.
-"""
 import os
 import shutil
 import subprocess
